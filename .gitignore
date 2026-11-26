@@ -2,7 +2,7 @@
 .idea/
 .vscode/
 bin/
-coverage.out
+coverage/
 *.log
 
 # Local credentials and private settings
@@ -39,5 +39,3 @@ outputs*/
 *.gguf
 .DS_Store
 Thumbs.db
-# Personal interview preparation
-*[Ii][Nn][Tt][Ee][Rr][Vv][Ii][Ee][Ww]*

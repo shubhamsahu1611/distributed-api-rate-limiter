@@ -1,171 +1,116 @@
-# Distributed API Rate Limiter
+# Distributed API Rate Limiter — Node.js
 
-A focused Go middleware service that protects an HTTP API with Redis-backed, multi-tier rate limiting. It supports atomic Token Bucket and Sliding Window algorithms, API-key tiers, rolling one-hour traffic metrics, health checks, structured logs, and graceful shutdown.
-
-## Architecture
+A distributed API rate limiter built with **Node.js, Express, and Redis**. Multiple application instances share tier-based limits, with atomic Redis Lua scripts enforcing each decision.
 
 ```mermaid
 flowchart LR
-    C["API client"] -->|"x-api-key"| M["Go rate-limit middleware"]
-    M --> T{"Configured algorithm"}
-    T -->|"TOKEN_BUCKET"| TB["Atomic Token Bucket Lua script"]
-    T -->|"SLIDING_WINDOW"| SW["Atomic sorted-set Lua script"]
-    TB --> R[(Redis)]
-    SW --> R
-    M -->|"allowed"| API["GET /api/data"]
-    M -->|"rejected"| E["HTTP 429 + Retry-After"]
-    M --> MC["Per-minute accepted/blocked counters"]
-    MC --> R
+    C[API client] -->|x-api-key| N[Node.js / Express middleware]
+    N -->|Atomic Lua decision| R[(Redis)]
+    R --> A{Allowed?}
+    A -->|Yes| OK[HTTP 200 + API response]
+    A -->|No| BLOCK[HTTP 429 + Retry-After]
 ```
 
-The Redis scripts perform read, update, expiration, and decision logic atomically. They use Redis server time so multiple application instances share a consistent clock. API keys are SHA-256 hashed before being placed in Redis keys.
+- **Distributed middleware:** two or more Node.js servers share Redis limits. Atomic Lua prevents concurrent requests from spending the same allowance.
+- **Two algorithms with live switching:** Token Bucket and Sliding Window Counter, independently selectable for free and premium tiers.
+- **Observability:** `GET /metrics` returns shared accepted, blocked, and total request counts immediately after each decision.
 
-## Features
+Only two dependencies: Express for HTTP middleware and `redis` for Redis access. No UI, database, login system, or background jobs.
 
-- **Multi-tier limits:** free keys default to 10 requests/minute; premium keys default to 100.
-- **Token Bucket:** supports bursts up to the tier capacity and refills continuously.
-- **Sliding Window:** counts the precise request timestamps in the trailing configured window.
-- **Runtime configuration:** choose an algorithm with `ACTIVE_ALGORITHM` and restart the service.
-- **Observability:** `/metrics` aggregates 60 expiring one-minute buckets, avoiding an unbounded event log.
-- **Production basics:** atomic Redis operations, fail-open/fail-closed policy, health check, timeouts, JSON logs, non-root container, and graceful shutdown.
+## Run
 
-## Quick start with Docker
+Requirements: Node.js 22+ and Docker Desktop running (or your own Redis server).
 
-Requirements: Docker Desktop with Docker Compose.
-
-```bash
-docker compose up --build
-```
-
-In another terminal:
-
-```bash
-curl -i -H "x-api-key: free_demo_key" http://localhost:8080/api/data
-curl http://localhost:8080/metrics
-curl http://localhost:8080/healthz
-```
-
-To trigger a `429` with the free tier:
-
-```bash
-for i in $(seq 1 12); do curl -s -o /dev/null -w "%{http_code}\n" -H "x-api-key: free_demo_key" http://localhost:8080/api/data; done
-```
-
-PowerShell equivalent:
+From the project root:
 
 ```powershell
-1..12 | ForEach-Object {
-    try {
-        (Invoke-WebRequest -Headers @{ "x-api-key" = "free_demo_key" } http://localhost:8080/api/data).StatusCode
-    } catch {
-        $_.Exception.Response.StatusCode.value__
-    }
-}
+npm install
+docker compose -p node-api-limiter up -d
+npm start
 ```
 
-Stop the stack with `docker compose down`. Add `-v` only when you also want to delete the persisted Redis data.
+The API runs at `http://127.0.0.1:3000`. Redis uses host port **6380** to keep it separate from other local Redis instances. If using an existing Redis server, skip Docker and set `$env:REDIS_URL = 'redis://127.0.0.1:6379'` before starting Node.js.
 
-## Run without Docker
-
-Requirements: Go 1.23+ and Redis 7+.
-
-1. Copy `.env.example` to `.env`.
-2. Start Redis on `localhost:6379`.
-3. Run `go mod tidy` once, then `go run ./cmd/server`.
-
-The service loads a local `.env` automatically. Environment variables set by the host take precedence.
-
-## Configuration
-
-| Variable | Default | Purpose |
-|---|---:|---|
-| `PORT` | `8080` | HTTP listen port |
-| `REDIS_ADDR` | `localhost:6379` | Redis host and port |
-| `REDIS_PASSWORD` | empty | Redis password |
-| `REDIS_DB` | `0` | Redis database number |
-| `ACTIVE_ALGORITHM` | `TOKEN_BUCKET` | `TOKEN_BUCKET` or `SLIDING_WINDOW` |
-| `RATE_LIMIT_WINDOW` | `1m` | Go duration used by both algorithms |
-| `FREE_LIMIT` | `10` | Free-tier requests per window |
-| `PREMIUM_LIMIT` | `100` | Premium-tier requests per window |
-| `FREE_API_KEY` | `free_demo_key` | Demo free-tier credential |
-| `PREMIUM_API_KEY` | `premium_demo_key` | Demo premium-tier credential |
-| `FAIL_OPEN` | `false` | Allow requests if the limit check fails |
-
-Do not use the demo keys in a deployed environment. In a larger system, replace this configuration map with a database or identity-service lookup and cache the tier assignment.
-
-## API
-
-### `GET /api/data`
-
-Requires `x-api-key`. Successful and rate-limited responses include:
-
-- `X-RateLimit-Limit`
-- `X-RateLimit-Remaining`
-- `X-RateLimit-Tier`
-- `X-RateLimit-Algorithm`
-- `Retry-After` on HTTP 429 responses
-
-Unknown or missing keys receive HTTP 401. A Redis failure receives HTTP 503 by default; set `FAIL_OPEN=true` if availability is more important than enforcing the limit.
-
-### `GET /metrics`
-
-Public rolling metric snapshot:
-
-```json
-{
-  "accepted": 450,
-  "blocked": 23,
-  "total": 473,
-  "drop_rate": "4.9%",
-  "window": "last_60_minutes"
-}
-```
-
-Only authenticated requests reaching the limiter are counted. The aggregation uses the current UTC minute plus the previous 59 minute buckets, so it is bounded and minute-granular.
-
-### `GET /healthz`
-
-Returns HTTP 200 when Redis responds and HTTP 503 otherwise.
-
-## Switch algorithms
-
-Set the environment variable and recreate the service:
-
-```bash
-ACTIVE_ALGORITHM=SLIDING_WINDOW docker compose up --build --force-recreate
-```
-
-In PowerShell:
+## Try the API and metrics
 
 ```powershell
-$env:ACTIVE_ALGORITHM = "SLIDING_WINDOW"
-docker compose up --build --force-recreate
+curl.exe -i -H "x-api-key: free_demo_key" http://127.0.0.1:3000/api/data
+1..12 | ForEach-Object { curl.exe -s -o NUL -w "%{http_code}\n" -H "x-api-key: free_demo_key" http://127.0.0.1:3000/api/data }
+curl.exe http://127.0.0.1:3000/metrics
 ```
 
-Algorithm changes intentionally require a restart so every replica uses the same configuration. The algorithms use separate Redis key prefixes, preventing incompatible state from being mixed.
+| API key | Tier | Limit / bucket capacity |
+| --- | --- | --- |
+| `free_demo_key` | free | 10 |
+| `premium_demo_key` | premium | 100 |
+
+Both use a 60-second window. The keys and limits are deliberately easy to find in `server.js`; these are demo credentials. Invalid keys receive `401`; requests exceeding the limit receive `429` and `Retry-After`. Redis errors receive `503`.
+
+Metrics look like `{"accepted":10,"blocked":3,"total":13}`. They are cumulative across both algorithms, tiers, and server instances for as long as this Redis state exists. Invalid keys, infrastructure errors, and calls to `/metrics` are excluded.
+
+## Switch algorithms without restarting
+
+Run these commands from the project root in another terminal:
+
+```powershell
+# Change only the free tier. Every server uses this on its next limit check.
+docker compose -p node-api-limiter exec redis redis-cli HSET node-limiter:algorithms free SLIDING_WINDOW_COUNTER
+
+# Premium can use its own algorithm.
+docker compose -p node-api-limiter exec redis redis-cli HSET node-limiter:algorithms premium SLIDING_WINDOW_COUNTER
+
+# Switch free users back to Token Bucket.
+docker compose -p node-api-limiter exec redis redis-cli HSET node-limiter:algorithms free TOKEN_BUCKET
+```
+
+Missing settings default to `TOKEN_BUCKET`. Settings are read inside the same atomic script as the decision. Each algorithm has separate state: the first switch starts fresh; switching back resumes any unexpired state. Repeated switching is not intended to preserve a single allowance across algorithms.
+
+## How it works
+
+1. Middleware reads `x-api-key` and finds its tier.
+2. Node.js calls `limiter.lua` in Redis.
+3. Lua reads the tier's active algorithm and Redis's clock.
+4. **Token Bucket:** replenish tokens continuously (`limit / 60` per second), up to capacity; spend one token per accepted request.
+5. **Sliding Window Counter:** estimate traffic as `currentCount + previousCount × (1 - elapsed / window)`. Accept only if adding one stays within the limit. Two counters give an approximate sliding window with constant memory; no per-request timestamp log is stored.
+6. Lua increments either `accepted` or `blocked` before returning its decision.
+7. Middleware serves the API response or returns `429`.
+
+Rate limiting helps mitigate application-layer request abuse; this project alone does not stop network-level or large distributed DDoS attacks. It limits known API keys, not all incoming traffic. "Distributed" here means multiple application instances sharing one Redis server, not Redis Cluster.
+
+## Check the distributed behavior
+
+Keep the first server running. Start another terminal in the project root:
+
+```powershell
+$env:PORT = '3001'
+npm start
+```
+
+Calls with the same key to ports 3000 and 3001 spend the **same** allowance. Both `/metrics` endpoints show the same counts.
 
 ## Tests
 
-```bash
-go test ./...
-go vet ./...
+With Redis running:
+
+```powershell
+npm test
 ```
 
-The unit tests cover configuration, credential-safe key construction, limiter result parsing, accepted requests, HTTP 429 behavior, unknown credentials, fail-closed behavior, and metrics output. The Redis algorithms themselves are kept in small atomic Lua scripts suitable for integration/load testing against a real Redis instance.
+The tests launch two independent Node.js processes and check both algorithms under concurrent traffic, tier limits, shared metrics, live switching, refill, window rollover, and invalid inputs. They use a unique Redis key prefix and delete only their own data.
 
-Optional integration tests exercise both Lua scripts against a Redis instance exposed on the host (for example, a separately installed local Redis):
+Read `server.js` first (HTTP and middleware), then `limiter.lua` (algorithms). `test.js` is verification code, not part of the running application.
 
-```bash
-REDIS_TEST_ADDR=localhost:6379 go test ./internal/limiter -run AgainstRedis
-```
+## Project structure
 
-## Usage examples
+| File | Purpose |
+| --- | --- |
+| `server.js` | Express server, API-key tiers, rate-limit middleware, and metrics endpoint |
+| `limiter.lua` | Atomic Token Bucket and Sliding Window Counter decisions in Redis |
+| `test.js` | Integration tests using two independent Node.js servers |
+| `compose.yaml` | Local Redis service |
+| `package.json` | Node.js dependencies and start/test commands |
+| `INTERVIEW_QUESTIONS.md` | Project explanations and interview preparation |
 
-1. Run the free-key loop and show HTTP 429 plus `Retry-After`.
-2. Call `/metrics` to show the blocked count and drop rate.
-3. repeat with the premium key to demonstrate tiering.
-4. Switch to `SLIDING_WINDOW`, recreate the container, and explain the tradeoff: more precise trailing-window enforcement in exchange for more Redis memory than Token Bucket.
+Stop Node.js with Ctrl+C. Stop this Redis instance with `docker compose -p node-api-limiter down`.
 
-## Repository contents
-
-This repository includes source code, tests, dependency manifests, setup documentation, and required example data. Downloaded datasets, trained models, caches, generated reports, benchmark logs, and personal interview preparation are excluded. Result paths mentioned above are generated locally by the documented commands; previously reported measurements describe the original local runs.
+Implementation references: [Express async error handling](https://expressjs.com/en/5x/guide/error-handling/), [Redis atomic Lua execution](https://redis.io/docs/latest/develop/programmability/eval-intro/).

@@ -1,6 +1,7 @@
 {
   "name": "distributed-api-rate-limiter",
   "version": "1.0.0",
+  "description": "Distributed API rate limiter built with Node.js, Express, and Redis, with Token Bucket and Sliding Window Counter algorithms.",
   "private": true,
   "type": "module",
   "scripts": {
